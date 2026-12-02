@@ -14,11 +14,7 @@ import aiohttp
 import pytest
 from aiointercept import aiointercept
 
-from tests.awsiot.mocks import (
-    make_mqtt_factory,
-    mock_aws_http_api,
-    patch_aws_manager_mqtt,
-)
+from tests.awsiot.mocks import FakePahoBroker, mock_aws_http_api
 from whirlpool.auth import Auth
 from whirlpool.awsiot.appliancesmanager import AppliancesManager as AwsAppliancesManager
 from whirlpool.awsiot.dryer import Dryer
@@ -65,6 +61,7 @@ def connect_laundry(
     backend_selector: BackendSelector,
     client_session_fixture: aiohttp.ClientSession,
     aiointercept_mock: aiointercept,
+    fake_paho_broker: FakePahoBroker,
 ) -> ConnectLaundry:
     """Connect a manager over `things`, answering capability requests by part.
 
@@ -76,18 +73,16 @@ def connect_laundry(
         capability_replies: dict[str, dict[str, Any] | None],
     ) -> AwsAppliancesManager:
         mock_aws_http_api(aiointercept_mock, backend_selector, things)
-        mqtt_factory = make_mqtt_factory(
-            None,
-            capability_replies,
-            getstate_replies_by_said={
+        fake_paho_broker.states.update(
+            {
                 WASHER_SAID: WASHER_STATE,
                 DRYER_SAID: DRYER_STATE,
                 Y_DRYER_SAID: Y_DRYER_STATE,
-            },
+            }
         )
-        with patch_aws_manager_mqtt(mqtt_factory):
-            manager = AwsAppliancesManager(auth, client_session_fixture, lambda: None)
-            assert await manager.connect() is True
+        fake_paho_broker.capabilities.update(capability_replies)
+        manager = AwsAppliancesManager(auth, client_session_fixture, lambda: None)
+        assert await manager.connect() is True
         return manager
 
     return _connect
@@ -185,11 +180,13 @@ async def test_fabriccare_category_is_not_routed(
     connect_laundry: ConnectLaundry,
 ) -> None:
     # "FabricCare" is the HTTP backend's category name; no AWS thing has
-    # reported it.
+    # reported it. Since #229 it loads as an unsupported appliance.
     thing = _dryer_thing(DRYER_THING["thingTypeName"], "FabricCare", DRYER_CAP_PART)
     manager = await connect_laundry([thing], {DRYER_CAP_PART: DRYER_CAPABILITY})
 
-    assert manager.all_appliances == {}
+    assert manager.washers == []
+    assert manager.dryers == []
+    assert [a.said for a in manager.unsupported_appliances] == [DRYER_SAID]
 
 
 async def test_capability_declaring_both_cavities_is_skipped(
